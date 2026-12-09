@@ -1,3 +1,5 @@
+# Animated version, see an example at: https://youtu.be/1WRKmJyXHQo
+
 # zsh-wrapped
 ### *spotify wrapped for nerds*
 ____
