@@ -1,99 +1,161 @@
+"""Shell history loading.
+
+load_history() is the real API. The module-level names the original project
+exposed (commands, binaries, timestamps, args_by_cmd, ...) are still available
+for modules.py / experiments.py through a lazy PEP 562 __getattr__, so the
+classic printer keeps working unchanged.
+"""
 import sys, os, datetime
 from pathlib import Path
 from collections import Counter
 
-# Get current shell using dark magic (works 90% of the time)
-# The .lstrip('-') is added to remove the leading hyphen from login shells (e.g., "-zsh" -> "zsh")
-shell = os.popen(f"ps -p {os.getppid()} -o comm=").read().strip().lstrip('-')
+KNOWN_SHELLS = ("zsh", "bash", "fish", "sh", "ksh", "mksh", "dash", "ash")
 
-if shell == "zsh":
-    base_dir = Path(os.environ.get("ZDOTDIR", Path.home()))
-elif shell == "fish":
-    base_dir = Path.home() / ".local/share/fish"
-else:
-    base_dir = Path.home()
 
-HIST_FILE = (
-    base_dir / ".zsh_history" if shell == "zsh"
-    else base_dir / "fish_history" if shell == "fish"
-    else base_dir / f".{shell}_history"
-)
+def detect_shell() -> str:
+    """Guess the user's shell: the parent process if it's a shell, else $SHELL."""
+    parent = os.popen(f"ps -p {os.getppid()} -o comm= 2>/dev/null").read().strip()
+    # strip the leading '-' of login shells ("-zsh" -> "zsh") and any path
+    parent = os.path.basename(parent.lstrip("-"))
+    if parent in KNOWN_SHELLS:
+        return parent
+    return os.path.basename(os.environ.get("SHELL", "")) or parent or "bash"
 
-# Exit with an error if that expected history file does not exist.
-if not HIST_FILE.exists():
-    # Provide a more informative error message
-    sys.exit(f"Error: History file not found at '{HIST_FILE}'. Detected shell is '{shell}'.")
 
-# Read the history file and store its contents
-with HIST_FILE.open('r', encoding='utf-8', errors='ignore') as hist:
-    lines = hist.readlines()
+def history_path(shell: str) -> Path:
+    histfile = os.environ.get("HISTFILE")
+    if histfile and Path(histfile).expanduser().exists():
+        return Path(histfile).expanduser()
+    home = Path.home()
+    if shell == "zsh":
+        return Path(os.environ.get("ZDOTDIR", home)) / ".zsh_history"
+    if shell == "fish":
+        data = Path(os.environ.get("XDG_DATA_HOME", home / ".local/share"))
+        return data / "fish" / "fish_history"
+    return home / f".{shell}_history"
 
-# Create big array of dictionaries of the command and the timestamp
-history_entries = []
 
-for line in lines:
-    # Use walrus operator correctly and skip empty lines
-    if not (line := line.strip()):
-        continue
+def _unmetafy(raw: bytes) -> bytes:
+    """zsh stores bytes >= 0x83 as 0x83 followed by (byte ^ 32)."""
+    if b"\x83" not in raw:
+        return raw
+    out, it = bytearray(), iter(raw)
+    for b in it:
+        out.append((next(it, 0x20) ^ 32) if b == 0x83 else b)
+    return bytes(out)
 
-    # Array entry outline
-    entry = {'cmd': None, 'timestamp': None}
 
-    if shell == "fish": # Parse fish history
-        if line.startswith("- cmd:"):
-            entry['cmd'] = line.split("cmd: ", 1)[1].strip()
-        elif line.startswith("when:") and history_entries:
-            # Ensure the last entry doesn't already have a timestamp
-            if history_entries[-1]['timestamp'] is None:
-                history_entries[-1]['timestamp'] = int(line.split("when: ", 1)[1].strip())
-        # If the line is a command, add it to history_entries immediately
-        if entry['cmd']:
-            history_entries.append(entry)
-
-    elif shell == "zsh": # Parse zsh history
-        # ZSH extended history format: : <timestamp>:<duration>;<command>
-        if line.startswith(':') and ';' in line:
-            parts = line.split(';', 1)
+def _parse_zsh(text):
+    entries = []
+    continuing = False
+    for line in text.split("\n"):
+        if continuing and entries:
+            # multi-line command: zsh writes a trailing backslash before each newline
+            cmd, ts = entries[-1]
+            entries[-1] = (cmd[:-1] + "\n" + line, ts)
+        elif line.startswith(": ") and ";" in line:
+            meta, cmd = line.split(";", 1)
             try:
-                # Extract timestamp, ignoring duration if present
-                entry['timestamp'] = int(parts[0].split(':')[1].strip())
-                entry['cmd'] = parts[1].strip()
+                ts = int(meta.split(":")[1].strip())
             except (ValueError, IndexError):
-                # If parsing timestamp fails, treat the whole line as a command
-                entry['cmd'] = line
-        else:
-            # Fallback for simple history format
-            entry['cmd'] = line
-
-        if entry['cmd']: # Append that info if everything worked
-            history_entries.append(entry)
-
-    else: # Parse other histories (probably bash)
-        entry['cmd'] = line.strip()
-        if entry['cmd']:
-            history_entries.append(entry)
+                ts = None
+            entries.append((cmd, ts))
+        elif line.strip():
+            entries.append((line, None))  # plain (non-extended) history
+        continuing = line.endswith("\\") and bool(entries)
+    return entries
 
 
-# --- Analysis Section ---
+def _parse_fish(text):
+    entries = []
+    for line in text.split("\n"):
+        s = line.strip()
+        if s.startswith("- cmd:"):
+            entries.append((s.split("cmd:", 1)[1].strip(), None))
+        elif s.startswith("when:") and entries and entries[-1][1] is None:
+            try:
+                entries[-1] = (entries[-1][0], int(s.split("when:", 1)[1]))
+            except ValueError:
+                pass
+    return entries
 
-# More refined arrays for modules to use
-commands = [entry['cmd'] for entry in history_entries if entry.get('cmd')]
-binaries = [cmd.split()[0] for cmd in commands if cmd]
-timestamps = [entry['timestamp'] for entry in history_entries if entry.get('timestamp')]
 
-# Handle cases where timestamps might not be available for all entries
-hours = [datetime.datetime.fromtimestamp(ts).hour for ts in timestamps]
-days_of_week = Counter(datetime.datetime.fromtimestamp(ts).strftime('%A') for ts in timestamps)
+def _parse_plain(text):
+    """bash & friends. With HISTTIMEFORMAT set, bash writes '#<epoch>' lines."""
+    entries, ts = [], None
+    for line in text.split("\n"):
+        if line.startswith("#") and line[1:].strip().isdigit():
+            ts = int(line[1:])
+        elif line.strip():
+            entries.append((line, ts))
+            ts = None
+    return entries
 
-args_by_cmd = {}
-for cmd_str in commands:
-    parts = cmd_str.split()
-    if not parts:
-        continue
-    binary = parts[0]
-    # Ensure the key exists before appending
-    if binary not in args_by_cmd:
-        args_by_cmd[binary] = []
-    # Append arguments if they exist
-    if len(parts) > 1:
-        args_by_cmd[binary].append(" ".join(parts[1:]))
+
+class History:
+    """Parsed history plus the derived arrays the stats code wants."""
+
+    def __init__(self, shell, path, entries):
+        self.shell = shell
+        self.HIST_FILE = self.path = path
+        entries = [(c.strip(), ts) for c, ts in entries if c and c.strip()]
+        self.history_entries = [{"cmd": c, "timestamp": ts} for c, ts in entries]
+        self.entries = entries
+        self.commands = [c for c, _ in entries]
+        self.binaries = [c.split()[0] for c in self.commands]
+        self.timestamps = [ts for _, ts in entries if ts]
+        dts = [datetime.datetime.fromtimestamp(ts) for ts in self.timestamps]
+        self.datetimes = dts
+        self.hours = [d.hour for d in dts]
+        self.days_of_week = Counter(d.strftime("%A") for d in dts)
+        self.args_by_cmd = {}
+        for cmd in self.commands:
+            parts = cmd.split()
+            lst = self.args_by_cmd.setdefault(parts[0], [])
+            if len(parts) > 1:
+                lst.append(" ".join(parts[1:]))
+
+
+def load_history(shell=None, path=None) -> History:
+    shell = shell or detect_shell()
+    path = Path(path).expanduser() if path else history_path(shell)
+    if not path.exists():
+        sys.exit(f"Error: history file not found at '{path}' (detected shell: '{shell}').\n"
+                 f"Try --shell zsh|bash|fish or --file PATH.")
+    raw = path.read_bytes()
+    if shell == "zsh":
+        raw = _unmetafy(raw)
+    text = raw.decode("utf-8", errors="replace")
+    if shell == "zsh":
+        entries = _parse_zsh(text)
+    elif shell == "fish":
+        entries = _parse_fish(text)
+    else:
+        entries = _parse_plain(text)
+    if not entries:
+        sys.exit(f"Error: no commands found in '{path}'.")
+    return History(shell, path, entries)
+
+
+# --- legacy module-level API (used by modules.py / experiments.py) ----------
+
+_config = {"shell": None, "path": None}
+_loaded = None
+_LEGACY = ("shell", "HIST_FILE", "history_entries", "commands", "binaries",
+           "timestamps", "hours", "days_of_week", "args_by_cmd")
+
+
+def configure(shell=None, path=None):
+    _config.update(shell=shell, path=path)
+
+
+def __getattr__(name):
+    global _loaded
+    if name in _LEGACY:
+        if _loaded is None:
+            _loaded = load_history(**_config)
+        return getattr(_loaded, name)
+    raise AttributeError(name)
+
+
+__all__ = ["sys", "os", "datetime", "Path", "Counter", *_LEGACY]
