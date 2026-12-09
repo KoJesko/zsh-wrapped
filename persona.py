@@ -57,8 +57,26 @@ def pick_persona(s: Stats) -> tuple[str, str, str] | None:
       s.sudo_count, s.git_count, s.editor_count, s.total, s.unique, s.streak
     art_key must be one of ART's keys.
     """
-    # TODO(you): decide the personality. Order matters -- the first rule that
-    # matches wins, so put the most distinctive archetypes first.
+    # First match wins: rare, distinctive habits come before common ones.
+    # Everything is a ratio so short and long histories are judged alike.
+    share = lambda n: n / s.total
+    top, top_n = s.top_cmds[0]
+    if s.has_time and s.night_ratio >= 0.25:
+        return ("THE NIGHT OWL", "Your best work happens after everyone else logs off.", "owl")
+    if s.has_time and s.morning_ratio >= 0.15:
+        return ("THE EARLY BIRD", "Terminal open before the coffee's even done.", "sun")
+    if share(s.git_count) >= 0.15:
+        return ("THE VERSION CONTROLLER", "Commit early, commit often, rebase fearlessly.", "branch")
+    if share(s.editor_count) >= 0.12:
+        return ("THE WORDSMITH", "Half your shell time is spent inside an editor.", "editor")
+    if share(s.sudo_count) >= 0.12:
+        return ("THE SYSADMIN", "With great power comes great sudo.", "gear")
+    if s.streak >= 30:
+        return ("THE MARATHONER", f"{s.streak} days straight. The terminal is home.", "default")
+    if share(top_n) >= 0.25:
+        return ("THE ONE-TRICK", f"Why learn other commands when {top} exists?", "default")
+    if s.unique / s.total >= 0.3:
+        return ("THE EXPLORER", f"{s.unique:,} different programs and counting.", "default")
     return None
 
 
